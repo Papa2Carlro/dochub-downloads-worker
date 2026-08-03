@@ -1,31 +1,25 @@
 /**
- * Doc Hub download tracker (Cloudflare Worker + R2).
+ * Doc Hub download tracker (Cloudflare Worker).
  *
- * Routes:
- *   GET /d/{mac|win|linux}  → count + 302 to latest installer
- *   GET /latest.json        → public updater manifest (from R2)
- *   GET /v/{version}/{file} → count + stream/redirect object from R2
- *   GET /stats              → JSON counters (requires ?token=STATS_TOKEN)
- *   GET /                   → tiny index of platforms
+ * Free ship (no R2 yet):
+ *   GET /store/*           → proxy to STORE_ORIGIN (Pages hosts catalog + .dhpack)
+ *   GET /                  → service index
+ *   GET /stats             → KV counters (requires STATS_TOKEN)
  *
- * R2 layout (bucket BINDING name: BUCKET):
- *   latest.json
- *   v0.1.0/Doc.Hub_0.1.0_aarch64.dmg
- *   v0.1.0/...
- *
- * latest.json may include:
- *   { "version": "0.1.0", "installers": { "mac": "v0.1.0/foo.dmg", ... }, "platforms": { ... } }
- * installers values are R2 object keys (or absolute https URLs).
+ * With R2 enabled (binding BUCKET):
+ *   GET /d/{mac|win|linux} → count + stream/redirect installer
+ *   GET /latest.json       → public updater manifest
+ *   GET /v/{version}/{file}→ tracked object from R2
  */
 
 export interface Env {
-  BUCKET: R2Bucket;
-  /** KV namespace for download counters */
+  /** Optional until R2 is enabled in the Cloudflare Dashboard. */
+  BUCKET?: R2Bucket;
   COUNTERS: KVNamespace;
-  /** Optional shared secret for GET /stats?token=… */
   STATS_TOKEN?: string;
-  /** Public origin shown in redirects, e.g. https://downloads.doc-hub.app */
   PUBLIC_ORIGIN?: string;
+  /** Pages origin hosting /store/catalog.json and .dhpack (free ship). */
+  STORE_ORIGIN?: string;
 }
 
 type Os = "mac" | "win" | "linux";
@@ -52,16 +46,26 @@ export default {
         return json(
           {
             service: "doc-hub-downloads",
+            mode: env.BUCKET ? "r2" : "store-proxy",
             endpoints: {
+              store: "/store/catalog.json",
               mac: "/d/mac",
               win: "/d/win",
               linux: "/d/linux",
               manifest: "/latest.json",
               stats: "/stats?token=…",
             },
+            store_origin: env.STORE_ORIGIN || null,
           },
           200,
         );
+      }
+
+      if (
+        path.startsWith("/store/") &&
+        (request.method === "GET" || request.method === "HEAD")
+      ) {
+        return proxyStore(path, env, request.method);
       }
 
       if (path === "/latest.json" && request.method === "GET") {
@@ -109,14 +113,60 @@ function json(body: unknown, status = 200): Response {
   });
 }
 
-async function readManifest(env: Env): Promise<Manifest | null> {
-  const obj = await env.BUCKET.get("latest.json");
+async function proxyStore(
+  path: string,
+  env: Env,
+  method: string = "GET",
+): Promise<Response> {
+  const origin = (env.STORE_ORIGIN || "").replace(/\/$/, "");
+  if (!origin) {
+    return json({ error: "store_origin_unset" }, 503);
+  }
+  const upstream = await fetch(`${origin}${path}`, {
+    method: method === "HEAD" ? "GET" : method,
+    headers: { "User-Agent": "dochub-downloads-worker/0.1" },
+  });
+  const headers = new Headers(cors());
+  const ct = upstream.headers.get("Content-Type");
+  if (ct) headers.set("Content-Type", ct);
+  headers.set(
+    "Cache-Control",
+    path.endsWith(".dhpack")
+      ? "public, max-age=300"
+      : "public, max-age=60",
+  );
+  if (method === "HEAD") {
+    return new Response(null, { status: upstream.status, headers });
+  }
+  return new Response(upstream.body, { status: upstream.status, headers });
+}
+
+async function requireBucket(env: Env): Promise<R2Bucket | Response> {
+  if (!env.BUCKET) {
+    return json(
+      {
+        error: "r2_not_enabled",
+        hint: "Enable R2 in Cloudflare Dashboard, create bucket dochub-downloads, uncomment [[r2_buckets]] in wrangler.toml, redeploy.",
+        store: "/store/catalog.json",
+      },
+      503,
+    );
+  }
+  return env.BUCKET;
+}
+
+async function readManifest(env: Env): Promise<Manifest | null | Response> {
+  const bucket = await requireBucket(env);
+  if (bucket instanceof Response) return bucket;
+  const obj = await bucket.get("latest.json");
   if (!obj) return null;
   return JSON.parse(await obj.text()) as Manifest;
 }
 
 async function serveLatestJson(env: Env): Promise<Response> {
-  const obj = await env.BUCKET.get("latest.json");
+  const bucket = await requireBucket(env);
+  if (bucket instanceof Response) return bucket;
+  const obj = await bucket.get("latest.json");
   if (!obj) return json({ error: "missing_latest_json" }, 404);
   const headers = new Headers(cors());
   headers.set("Content-Type", "application/json; charset=utf-8");
@@ -170,7 +220,6 @@ function installerKey(manifest: Manifest, os: Os): string | null {
   );
 }
 
-/** Prefer R2 key; if absolute URL to same host path /v/… extract key. */
 function r2KeyFromUrl(url?: string): string | null {
   if (!url) return null;
   if (!/^https?:\/\//i.test(url)) return url.replace(/^\//, "");
@@ -190,9 +239,10 @@ async function trackedPlatformRedirect(
   reqUrl: URL,
 ): Promise<Response> {
   if (!OS_SET.has(os)) return json({ error: "bad_os" }, 400);
-  const manifest = await readManifest(env);
-  if (!manifest) return json({ error: "missing_latest_json" }, 404);
-  const key = installerKey(manifest, os);
+  const manifestOrErr = await readManifest(env);
+  if (manifestOrErr instanceof Response) return manifestOrErr;
+  if (!manifestOrErr) return json({ error: "missing_latest_json" }, 404);
+  const key = installerKey(manifestOrErr, os);
   if (!key) return json({ error: `no_installer_for_${os}` }, 404);
 
   if (/^https?:\/\//i.test(key)) {
@@ -207,20 +257,14 @@ async function trackedObject(
   key: string,
   os: Os | "other",
   env: Env,
-  reqUrl?: URL,
+  _reqUrl?: URL,
 ): Promise<Response> {
-  const obj = await env.BUCKET.get(key);
+  const bucket = await requireBucket(env);
+  if (bucket instanceof Response) return bucket;
+  const obj = await bucket.get(key);
   if (!obj) return json({ error: "object_not_found", key }, 404);
 
   await bump(env, os === "other" ? "other" : os);
-
-  // Prefer redirect to a stable public URL when PUBLIC_ORIGIN is set (cheaper egress via R2 custom domain).
-  // If the object is only reachable via Worker binding, stream it.
-  const origin = (env.PUBLIC_ORIGIN || reqUrl?.origin || "").replace(/\/$/, "");
-  const m = key.match(/^v([^/]+)\/(.+)$/);
-  if (origin && m) {
-    // Same worker path — would recurse. Stream instead.
-  }
 
   const headers = new Headers(cors());
   headers.set(

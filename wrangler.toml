@@ -1,14 +1,25 @@
+workers_dev = true
 name = "dochub-downloads"
 main = "src/index.ts"
 compatibility_date = "2025-07-01"
 
-# wrangler secret put STATS_TOKEN
-# Optional: PUBLIC_ORIGIN = https://downloads.doc-hub.app
+# Free ship defaults (before downloads.doc-hub.app):
+#   PUBLIC_ORIGIN = https://dochub-downloads.<account>.workers.dev
+#   STORE_ORIGIN  = https://dochub-site.pages.dev
+#
+# R2: enable in Dashboard (Storage → R2), then:
+#   wrangler r2 bucket create dochub-downloads
+# and uncomment [[r2_buckets]] below.
 
-[[r2_buckets]]
-binding = "BUCKET"
-bucket_name = "dochub-downloads"
+[vars]
+STORE_ORIGIN = "https://dochub-site.pages.dev"
+
+# wrangler secret put STATS_TOKEN
 
 [[kv_namespaces]]
 binding = "COUNTERS"
-id = "REPLACE_WITH_KV_NAMESPACE_ID"
+id = "95bb266b74c043d78fc62ec05e4d7736"
+
+# [[r2_buckets]]
+# binding = "BUCKET"
+# bucket_name = "dochub-downloads"
