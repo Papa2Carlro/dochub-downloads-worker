@@ -1,0 +1,14 @@
+name = "dochub-downloads"
+main = "src/index.ts"
+compatibility_date = "2025-07-01"
+
+# wrangler secret put STATS_TOKEN
+# Optional: PUBLIC_ORIGIN = https://downloads.doc-hub.app
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "dochub-downloads"
+
+[[kv_namespaces]]
+binding = "COUNTERS"
+id = "REPLACE_WITH_KV_NAMESPACE_ID"
