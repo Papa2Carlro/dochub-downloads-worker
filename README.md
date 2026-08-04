@@ -1,67 +1,58 @@
 # Doc Hub downloads Worker
 
-Serves installers from **R2**, counts hits in **KV**, used by the landing CTAs
-(`VITE_DOWNLOADS_BASE=https://downloads.doc-hub.app`).
+Serves installers from **R2**, counts hits in **KV**, proxies first-party
+**store** assets, and hosts **pack license keys** (D1) for paid packs.
+
+Live: `https://dochub-downloads.dochubhq.workers.dev`
 
 ## Setup
 
-1. Cloudflare account → create R2 bucket `dochub-downloads`
-2. Create KV namespace, paste id into `wrangler.toml`
-3. `cd site/workers/downloads && pnpm install`
-4. `pnpm exec wrangler secret put STATS_TOKEN`
-5. `pnpm deploy`
-6. Attach custom domain `downloads.doc-hub.app`
+1. Cloudflare account → create R2 bucket `dochub-downloads` (optional until installers)
+2. KV namespace bound as `COUNTERS` (already in `wrangler.toml`)
+3. D1 database `dochub-licenses` bound as `LICENSES`
+4. `pnpm install`
+5. Secrets:
+   ```bash
+   pnpm exec wrangler secret put STATS_TOKEN
+   pnpm exec wrangler secret put GUMROAD_WEBHOOK_SECRET
+   pnpm exec wrangler secret put DOCHUB_LICENSE_SIGNING_KEY
+   # PKCS8 Ed25519 DER base64 — see scripts/gen-license-keys.mjs
+   ```
+6. Apply D1 migrations: `pnpm run db:migrate`
+7. `pnpm deploy`
+8. Attach custom domain `downloads.doc-hub.app` when ready
 
-## Upload a release
+## License API (ADR 0024)
 
-```bash
-# after local/CI tauri build
-VERSION=0.1.0
-aws s3 cp ./Doc.Hub_${VERSION}_aarch64.dmg \
-  r2://dochub-downloads/v${VERSION}/ \
-  --endpoint-url https://<ACCOUNT_ID>.r2.cloudflarestorage.com
-# …plus win/linux artifacts, signatures, then latest.json
+| Method | Path | Role |
+|--------|------|------|
+| `POST` | `/license/gumroad-webhook` | Create license (idempotent on `sale_id`) |
+| `POST` | `/license/activate` | `{ key, pack_id, machine_hash }` → signed `.lic` |
+| `POST` | `/license/deactivate` | Free a seat |
+| `POST` | `/license/transfer` | Deactivate `from` + activate `to` |
+| `GET` | `/license/status?key=` | Seat diagnostics (key last-4 only) |
+| `POST` | `/license/revoke` | Operator revoke (webhook secret) |
+
+Gumroad ping URL example:
+
+```
+https://dochub-downloads.dochubhq.workers.dev/license/gumroad-webhook?secret=$GUMROAD_WEBHOOK_SECRET
 ```
 
-Or use `wrangler r2 object put`.
+Enable **license keys** on the Gumroad product. Map permalink → `pack_id` via
+`GUMROAD_PACK_MAP` (default includes `visual-ship` → `com.dochub.pack.visual-ship`).
 
-`latest.json` example:
+Default seats: **2** (`LICENSE_DEFAULT_SEATS`).
 
-```json
-{
-  "version": "0.1.0",
-  "notes": "Doc Hub 0.1.0",
-  "pub_date": "2026-07-29T12:00:00Z",
-  "installers": {
-    "mac": "v0.1.0/Doc.Hub_0.1.0_aarch64.dmg",
-    "win": "v0.1.0/Doc.Hub_0.1.0_x64-setup.exe",
-    "linux": "v0.1.0/Doc.Hub_0.1.0_amd64.AppImage"
-  },
-  "platforms": {
-    "darwin-aarch64": {
-      "url": "https://downloads.doc-hub.app/v/0.1.0/Doc.Hub_0.1.0_aarch64.app.tar.gz",
-      "signature": "…"
-    }
-  }
-}
-```
+## Store proxy (ADR 0022)
 
-Landing hits `/d/mac` (etc.) → counter++ → file stream.
+| Route | Behavior |
+|-------|----------|
+| `GET /store/*` | Proxy to `STORE_ORIGIN` (Pages) |
+| Catalog | `/store/catalog.json` |
 
-Stats: `GET /stats?token=$STATS_TOKEN` → `{ mac, win, linux, total }`.
+## Installers (R2)
 
-App updater endpoint: `https://downloads.doc-hub.app/latest.json`
+When R2 is enabled: `/d/{mac|win|linux}`, `/latest.json`, `/v/{version}/{file}`.
 
-## First-party store (ADR 0022)
-
-Also host under the same origin (static R2 or Worker route):
-
-| Object | Path |
-|--------|------|
-| Catalog | `store/catalog.json` |
-| Packs | `store/{extension_id}/{version}.dhpack` |
-
-Host / CLI default: `https://downloads.doc-hub.app/store/catalog.json`
-(`DOCHUB_STORE_CATALOG_URL` overrides). Landing can mirror
-`site/public/store/catalog.json` via Pages until R2 is canonical.
-
+Stats: `GET /stats?token=$STATS_TOKEN`.

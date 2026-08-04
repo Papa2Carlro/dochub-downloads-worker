@@ -10,9 +10,16 @@ compatibility_date = "2025-07-01"
 # R2: enable in Dashboard (Storage → R2), then:
 #   wrangler r2 bucket create dochub-downloads
 # and uncomment [[r2_buckets]] below.
+#
+# License secrets:
+#   wrangler secret put GUMROAD_WEBHOOK_SECRET
+#   wrangler secret put DOCHUB_LICENSE_SIGNING_KEY   # PKCS8 Ed25519 DER base64
+# Optional var GUMROAD_PACK_MAP JSON: {"visual-ship":"com.dochub.pack.visual-ship"}
 
 [vars]
 STORE_ORIGIN = "https://dochub-site.pages.dev"
+GUMROAD_PACK_MAP = "{\"visual-ship\":\"com.dochub.pack.visual-ship\",\"visual-ship-gate\":\"com.dochub.pack.visual-ship\",\"dtj\":\"com.dochub.pack.dtj\",\"dtj-trace-gate\":\"com.dochub.pack.dtj\"}"
+LICENSE_DEFAULT_SEATS = "2"
 
 # wrangler secret put STATS_TOKEN
 
@@ -20,6 +27,12 @@ STORE_ORIGIN = "https://dochub-site.pages.dev"
 binding = "COUNTERS"
 id = "95bb266b74c043d78fc62ec05e4d7736"
 
-# [[r2_buckets]]
-# binding = "BUCKET"
-# bucket_name = "dochub-downloads"
+[[d1_databases]]
+binding = "LICENSES"
+database_name = "dochub-licenses"
+database_id = "3d6ae942-061f-4ec5-8401-04b081a55f18"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "dochub-downloads"

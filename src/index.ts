@@ -6,13 +6,19 @@
  *   GET /                  → service index
  *   GET /stats             → KV counters (requires STATS_TOKEN)
  *
+ * License keys (ADR 0024 draft):
+ *   POST /license/gumroad-webhook|activate|deactivate|transfer|revoke
+ *   GET  /license/status
+ *
  * With R2 enabled (binding BUCKET):
  *   GET /d/{mac|win|linux} → count + stream/redirect installer
  *   GET /latest.json       → public updater manifest
  *   GET /v/{version}/{file}→ tracked object from R2
  */
 
-export interface Env {
+import { corsLicense, handleLicenseRoute, type LicenseEnv } from "./license";
+
+export interface Env extends LicenseEnv {
   /** Optional until R2 is enabled in the Cloudflare Dashboard. */
   BUCKET?: R2Bucket;
   COUNTERS: KVNamespace;
@@ -38,10 +44,15 @@ export default {
     const path = url.pathname.replace(/\/+$/, "") || "/";
 
     if (request.method === "OPTIONS") {
-      return new Response(null, { headers: cors() });
+      return new Response(null, {
+        headers: path.startsWith("/license") ? corsLicense() : cors(),
+      });
     }
 
     try {
+      const license = await handleLicenseRoute(request, env, path);
+      if (license) return license;
+
       if (path === "/" && request.method === "GET") {
         return json(
           {
@@ -54,8 +65,12 @@ export default {
               linux: "/d/linux",
               manifest: "/latest.json",
               stats: "/stats?token=…",
+              license_activate: "/license/activate",
+              license_status: "/license/status",
+              gumroad_webhook: "/license/gumroad-webhook",
             },
             store_origin: env.STORE_ORIGIN || null,
+            d1: Boolean(env.LICENSES),
           },
           200,
         );
