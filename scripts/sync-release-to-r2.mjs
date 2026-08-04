@@ -10,6 +10,7 @@
  */
 import { mkdir, writeFile, readFile, readdir } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
+
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -65,10 +66,25 @@ for (const asset of release.assets || []) {
 const latestPath = path.join(outDir, "latest.json");
 let latest = JSON.parse(await readFile(latestPath, "utf8"));
 const platforms = latest.platforms || {};
+const localNames = new Set(await readdir(outDir));
 for (const [k, v] of Object.entries(platforms)) {
   if (!v?.url) continue;
-  const name = decodeURIComponent(v.url.split("/").pop());
-  v.url = `${WORKER}/v/${version}/${encodeURIComponent(name)}`;
+  let name = decodeURIComponent(v.url.split("/").pop());
+  // GH asset names may use dots where the builder used spaces
+  if (!localNames.has(name)) {
+    const dotted = name.replace(/ /g, ".");
+    if (localNames.has(dotted)) name = dotted;
+  }
+  // Prefer exact local filename; do not encode dots into %20
+  v.url = `${WORKER}/v/${version}/${encodeURIComponent(name).replace(/%20/g, ".")}`;
+}
+// macos-latest produces aarch64 .app.tar.gz without arch in the name
+if (platforms["darwin-x86_64"] && !platforms["darwin-aarch64"]) {
+  const mac = localNames.has("Doc.Hub.app.tar.gz") || [...localNames].some((n) => n.endsWith(".app.tar.gz"));
+  if (mac) {
+    platforms["darwin-aarch64"] = { ...platforms["darwin-x86_64"] };
+    delete platforms["darwin-x86_64"];
+  }
 }
 const installers = {};
 for (const [plat, os] of [
