@@ -5,3 +5,4 @@ node_modules/
 .license_signing.*
 .license_verify.*
 .gumroad_webhook_secret
+.sync-release/

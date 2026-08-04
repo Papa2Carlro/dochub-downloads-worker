@@ -1,0 +1,106 @@
+#!/usr/bin/env node
+/**
+ * Download a GitHub Release from Papa2Carlro/dochub-releases and upload to R2,
+ * rewriting latest.json URLs to the downloads Worker.
+ *
+ * Usage:
+ *   GITHUB_TOKEN=… node scripts/sync-release-to-r2.mjs v0.1.0
+ *
+ * Requires: wrangler logged in; R2 bucket dochub-downloads bound.
+ */
+import { mkdir, writeFile, readFile, readdir } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const tag = (process.argv[2] || "").trim();
+if (!tag) {
+  console.error("Usage: node scripts/sync-release-to-r2.mjs v0.1.0");
+  process.exit(1);
+}
+const version = tag.replace(/^v/, "");
+const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || process.env.DIST_GITHUB_TOKEN;
+if (!token) {
+  console.error("Set GITHUB_TOKEN (contents:read on Papa2Carlro/dochub-releases)");
+  process.exit(1);
+}
+
+const DIST_REPO = "Papa2Carlro/dochub-releases";
+const WORKER = "https://dochub-downloads.dochubhq.workers.dev";
+const BUCKET = "dochub-downloads";
+const outDir = path.join(__dirname, "..", ".sync-release", version);
+
+async function gh(apiPath) {
+  const res = await fetch(`https://api.github.com${apiPath}`, {
+    headers: {
+      Authorization: `token ${token}`,
+      Accept: "application/vnd.github+json",
+      "User-Agent": "dochub-r2-sync",
+    },
+  });
+  if (!res.ok) throw new Error(`${apiPath} ${res.status} ${await res.text()}`);
+  return res.json();
+}
+
+await mkdir(outDir, { recursive: true });
+const release = await gh(`/repos/${DIST_REPO}/releases/tags/${tag}`);
+console.log("release", release.name, "assets", release.assets?.length);
+
+for (const asset of release.assets || []) {
+  const dest = path.join(outDir, asset.name);
+  console.log("download", asset.name);
+  const res = await fetch(asset.url, {
+    headers: {
+      Authorization: `token ${token}`,
+      Accept: "application/octet-stream",
+      "User-Agent": "dochub-r2-sync",
+    },
+    redirect: "follow",
+  });
+  if (!res.ok) throw new Error(`download ${asset.name}: ${res.status}`);
+  await writeFile(dest, Buffer.from(await res.arrayBuffer()));
+}
+
+const latestPath = path.join(outDir, "latest.json");
+let latest = JSON.parse(await readFile(latestPath, "utf8"));
+const platforms = latest.platforms || {};
+for (const [k, v] of Object.entries(platforms)) {
+  if (!v?.url) continue;
+  const name = decodeURIComponent(v.url.split("/").pop());
+  v.url = `${WORKER}/v/${version}/${encodeURIComponent(name)}`;
+}
+const installers = {};
+for (const [plat, os] of [
+  ["darwin-aarch64", "mac"],
+  ["darwin-x86_64", "mac"],
+  ["windows-x86_64", "win"],
+  ["linux-x86_64", "linux"],
+]) {
+  const url = platforms[plat]?.url;
+  if (url && !installers[os]) installers[os] = url;
+}
+latest = {
+  ...latest,
+  version: latest.version || version,
+  installers: { ...(latest.installers || {}), ...installers },
+  platforms,
+};
+await writeFile(latestPath, JSON.stringify(latest, null, 2) + "\n");
+console.log("rewrote latest.json → Worker URLs", Object.keys(platforms));
+
+function wranglerPut(local, key) {
+  const r = spawnSync(
+    "npx",
+    ["wrangler", "r2", "object", "put", `${BUCKET}/${key}`, "--file", local, "--remote"],
+    { cwd: path.join(__dirname, ".."), stdio: "inherit", shell: process.platform === "win32" },
+  );
+  if (r.status !== 0) process.exit(r.status || 1);
+}
+
+for (const name of await readdir(outDir)) {
+  if (name === "latest.json") continue;
+  wranglerPut(path.join(outDir, name), `v${version}/${name}`);
+}
+wranglerPut(latestPath, "latest.json");
+console.log("done. smoke:", `${WORKER}/latest.json`);
