@@ -10,6 +10,9 @@
  *   POST /license/gumroad-webhook|activate|deactivate|transfer|revoke
  *   GET  /license/status
  *
+ * Device install-set (no accounts):
+ *   PUT/GET /device/install-set  — machine_hash + device_token; intent only
+ *
  * With R2 enabled (binding BUCKET):
  *   GET /d/{mac|win|linux} → count + stream/redirect installer
  *   GET /latest.json       → public updater manifest
@@ -17,6 +20,7 @@
  */
 
 import { corsLicense, handleLicenseRoute, type LicenseEnv } from "./license";
+import { handleDeviceInstallRoute } from "./device_install";
 
 export interface Env extends LicenseEnv {
   /** Optional until R2 is enabled in the Cloudflare Dashboard. */
@@ -53,6 +57,9 @@ export default {
       const license = await handleLicenseRoute(request, env, path);
       if (license) return license;
 
+      const device = await handleDeviceInstallRoute(request, env, path);
+      if (device) return device;
+
       if (path === "/" && request.method === "GET") {
         return json(
           {
@@ -68,6 +75,7 @@ export default {
               license_activate: "/license/activate",
               license_status: "/license/status",
               gumroad_webhook: "/license/gumroad-webhook",
+              device_install_set: "/device/install-set",
             },
             store_origin: env.STORE_ORIGIN || null,
             d1: Boolean(env.LICENSES),

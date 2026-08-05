@@ -51,6 +51,27 @@ Default seats: **2** (`LICENSE_DEFAULT_SEATS`).
 | `GET /store/*` | Proxy to `STORE_ORIGIN` (Pages) |
 | Catalog | `/store/catalog.json` |
 
+## Device install-set (no accounts)
+
+Intent-only backup of which packs this machine has installed/enabled.
+Bits still come from CDN `.dhpack` + local extract — Worker does **not** host plugin trees.
+
+| Method | Path | Body / query |
+|--------|------|----------------|
+| `PUT` | `/device/install-set` | `{ machine_hash, device_token, packs[] }` |
+| `GET` | `/device/install-set` | `?machine_hash=&device_token=` |
+
+CLI:
+
+```bash
+dm extension sync status --json
+dm extension sync push --json
+dm extension sync pull --json
+dm extension sync pull --apply --json   # install missing from store
+```
+
+`device_token` lives in `~/.config/doc-hub/device_token` (created on first push/pull).
+
 ## Installers (R2)
 
 When R2 is enabled: `/d/{mac|win|linux}`, `/latest.json`, `/v/{version}/{file}`.
