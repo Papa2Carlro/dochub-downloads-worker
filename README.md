@@ -76,4 +76,5 @@ dm extension sync pull --apply --json   # install missing from store
 
 When R2 is enabled: `/d/{mac|win|linux}`, `/latest.json`, `/v/{version}/{file}`.
 
-Stats: `GET /stats?token=$STATS_TOKEN`.
+Stats: `GET /stats?token=$STATS_TOKEN` → `{ mac, win, linux, total, devices? }`.
+`devices` = D1 count of `device_install_sets` (+ last `updated_at`) when LICENSES is bound.

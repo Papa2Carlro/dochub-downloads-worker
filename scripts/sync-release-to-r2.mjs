@@ -86,7 +86,30 @@ if (platforms["darwin-x86_64"] && !platforms["darwin-aarch64"]) {
     delete platforms["darwin-x86_64"];
   }
 }
-const installers = {};
+const installers = { ...(latest.installers || {}) };
+// Prefer real installer artifacts (DMG/EXE/AppImage) over updater archives.
+const preferName = (os) => {
+  const names = [...localNames];
+  if (os === "mac") {
+    return (
+      names.find((n) => /\.dmg$/i.test(n)) ||
+      names.find((n) => /\.app\.tar\.gz$/i.test(n))
+    );
+  }
+  if (os === "win") {
+    return names.find((n) => /\.exe$/i.test(n));
+  }
+  return (
+    names.find((n) => /\.AppImage$/i.test(n)) ||
+    names.find((n) => /\.deb$/i.test(n))
+  );
+};
+for (const os of ["mac", "win", "linux"]) {
+  const name = preferName(os);
+  if (name) {
+    installers[os] = `${WORKER}/v/${version}/${encodeURIComponent(name).replace(/%20/g, ".")}`;
+  }
+}
 for (const [plat, os] of [
   ["darwin-aarch64", "mac"],
   ["darwin-x86_64", "mac"],
@@ -99,11 +122,12 @@ for (const [plat, os] of [
 latest = {
   ...latest,
   version: latest.version || version,
-  installers: { ...(latest.installers || {}), ...installers },
+  installers,
   platforms,
 };
 await writeFile(latestPath, JSON.stringify(latest, null, 2) + "\n");
 console.log("rewrote latest.json → Worker URLs", Object.keys(platforms));
+console.log("installers", installers);
 
 function wranglerPut(local, key) {
   const r = spawnSync(
@@ -120,3 +144,28 @@ for (const name of await readdir(outDir)) {
 }
 wranglerPut(latestPath, "latest.json");
 console.log("done. smoke:", `${WORKER}/latest.json`);
+
+async function smokeUrl(url, label) {
+  const head = await fetch(url, { method: "HEAD", redirect: "follow" });
+  if (!head.ok) {
+    // Some CDNs mishandle HEAD — fall back to ranged GET.
+    const get = await fetch(url, {
+      method: "GET",
+      headers: { Range: "bytes=0-0" },
+      redirect: "follow",
+    });
+    if (!(get.ok || get.status === 206)) {
+      throw new Error(`smoke fail ${label}: HEAD ${head.status} GET ${get.status} ${url}`);
+    }
+  }
+  console.log("smoke ok", label, url);
+}
+
+await smokeUrl(`${WORKER}/latest.json`, "latest.json");
+for (const [os, url] of Object.entries(installers)) {
+  if (url) await smokeUrl(url, `installer.${os}`);
+}
+for (const [plat, meta] of Object.entries(platforms)) {
+  if (meta?.url) await smokeUrl(meta.url, `platform.${plat}`);
+}
+console.log("release smoke passed");

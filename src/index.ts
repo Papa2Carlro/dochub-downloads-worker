@@ -91,8 +91,8 @@ export default {
         return proxyStore(path, env, request.method);
       }
 
-      if (path === "/latest.json" && request.method === "GET") {
-        return serveLatestJson(env);
+      if (path === "/latest.json" && (request.method === "GET" || request.method === "HEAD")) {
+        return serveLatestJson(env, request.method);
       }
 
       if (path === "/stats" && request.method === "GET") {
@@ -100,14 +100,14 @@ export default {
       }
 
       const d = path.match(/^\/d\/(mac|win|linux)$/);
-      if (d && request.method === "GET") {
-        return trackedPlatformRedirect(d[1] as Os, env, url);
+      if (d && (request.method === "GET" || request.method === "HEAD")) {
+        return trackedPlatformRedirect(d[1] as Os, env, url, request.method);
       }
 
       const v = path.match(/^\/v\/([^/]+)\/(.+)$/);
-      if (v && request.method === "GET") {
+      if (v && (request.method === "GET" || request.method === "HEAD")) {
         const key = `v${v[1].replace(/^v/, "")}/${v[2]}`;
-        return trackedObject(key, inferOsFromName(v[2]), env);
+        return trackedObject(key, inferOsFromName(v[2]), env, request.method);
       }
 
       return json({ error: "not_found" }, 404);
@@ -186,7 +186,7 @@ async function readManifest(env: Env): Promise<Manifest | null | Response> {
   return JSON.parse(await obj.text()) as Manifest;
 }
 
-async function serveLatestJson(env: Env): Promise<Response> {
+async function serveLatestJson(env: Env, method: string = "GET"): Promise<Response> {
   const bucket = await requireBucket(env);
   if (bucket instanceof Response) return bucket;
   const obj = await bucket.get("latest.json");
@@ -194,6 +194,10 @@ async function serveLatestJson(env: Env): Promise<Response> {
   const headers = new Headers(cors());
   headers.set("Content-Type", "application/json; charset=utf-8");
   headers.set("Cache-Control", "public, max-age=60");
+  if (method === "HEAD") {
+    if (obj.size != null) headers.set("Content-Length", String(obj.size));
+    return new Response(null, { status: 200, headers });
+  }
   return new Response(obj.body, { headers });
 }
 
@@ -214,7 +218,27 @@ async function serveStats(url: URL, env: Env): Promise<Response> {
   const win = Number((await env.COUNTERS.get("dl:win")) || "0");
   const linux = Number((await env.COUNTERS.get("dl:linux")) || "0");
   const total = Number((await env.COUNTERS.get("dl:total")) || "0");
-  return json({ mac, win, linux, total });
+
+  let devices: {
+    count: number;
+    last_updated_at: string | null;
+  } | null = null;
+  if (env.LICENSES) {
+    try {
+      const row = await env.LICENSES.prepare(
+        `SELECT COUNT(*) AS c, MAX(updated_at) AS last_updated
+         FROM device_install_sets`,
+      ).first<{ c: number; last_updated: string | null }>();
+      devices = {
+        count: Number(row?.c ?? 0),
+        last_updated_at: row?.last_updated ?? null,
+      };
+    } catch {
+      devices = { count: 0, last_updated_at: null };
+    }
+  }
+
+  return json({ mac, win, linux, total, devices });
 }
 
 function inferOsFromName(name: string): Os | "other" {
@@ -260,6 +284,7 @@ async function trackedPlatformRedirect(
   os: Os,
   env: Env,
   reqUrl: URL,
+  method: string = "GET",
 ): Promise<Response> {
   if (!OS_SET.has(os)) return json({ error: "bad_os" }, 400);
   const manifestOrErr = await readManifest(env);
@@ -269,25 +294,36 @@ async function trackedPlatformRedirect(
   if (!key) return json({ error: `no_installer_for_${os}` }, 404);
 
   if (/^https?:\/\//i.test(key)) {
+    // Prefer direct R2 key when URL points at this Worker — avoids
+    // recursive HEAD/GET through the public edge.
+    const asKey = r2KeyFromUrl(key);
+    if (asKey) {
+      return trackedObject(asKey, os, env, method);
+    }
+    if (method === "HEAD") {
+      const probe = await fetch(key, { method: "HEAD", redirect: "follow" });
+      return new Response(null, {
+        status: probe.status,
+        headers: cors(),
+      });
+    }
     await bump(env, os);
     return Response.redirect(key, 302);
   }
 
-  return trackedObject(key, os, env, reqUrl);
+  return trackedObject(key, os, env, method);
 }
 
 async function trackedObject(
   key: string,
   os: Os | "other",
   env: Env,
-  _reqUrl?: URL,
+  method: string = "GET",
 ): Promise<Response> {
   const bucket = await requireBucket(env);
   if (bucket instanceof Response) return bucket;
-  const obj = await bucket.get(key);
+  const obj = await bucket.head(key);
   if (!obj) return json({ error: "object_not_found", key }, 404);
-
-  await bump(env, os === "other" ? "other" : os);
 
   const headers = new Headers(cors());
   headers.set(
@@ -302,7 +338,15 @@ async function trackedObject(
   );
   headers.set("Cache-Control", "private, no-store");
   if (obj.size != null) headers.set("Content-Length", String(obj.size));
-  return new Response(obj.body, { headers });
+
+  if (method === "HEAD") {
+    return new Response(null, { status: 200, headers });
+  }
+
+  const bodyObj = await bucket.get(key);
+  if (!bodyObj) return json({ error: "object_not_found", key }, 404);
+  await bump(env, os === "other" ? "other" : os);
+  return new Response(bodyObj.body, { headers });
 }
 
 function guessContentType(key: string): string | null {
