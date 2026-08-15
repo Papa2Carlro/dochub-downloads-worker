@@ -13,6 +13,9 @@
  * Device install-set (no accounts):
  *   PUT/GET /device/install-set  — machine_hash + device_token; intent only
  *
+ * Feedback (site + app → D1):
+ *   POST /feedback           — validate, rate-limit, persist to feedback_reports
+ *
  * With R2 enabled (binding BUCKET):
  *   GET /d/{mac|win|linux} → count + stream/redirect installer
  *   GET /latest.json       → public updater manifest
@@ -21,6 +24,7 @@
 
 import { corsLicense, handleLicenseRoute, type LicenseEnv } from "./license";
 import { handleDeviceInstallRoute } from "./device_install";
+import { corsFeedback, handleFeedbackRoute } from "./feedback";
 
 export interface Env extends LicenseEnv {
   /** Optional until R2 is enabled in the Cloudflare Dashboard. */
@@ -30,6 +34,8 @@ export interface Env extends LicenseEnv {
   PUBLIC_ORIGIN?: string;
   /** Pages origin hosting /store/catalog.json and .dhpack (free ship). */
   STORE_ORIGIN?: string;
+  /** Optional n8n webhook for feedback fan-out (best-effort; D1 is SoT). */
+  FEEDBACK_N8N_WEBHOOK_URL?: string;
 }
 
 type Os = "mac" | "win" | "linux";
@@ -48,9 +54,12 @@ export default {
     const path = url.pathname.replace(/\/+$/, "") || "/";
 
     if (request.method === "OPTIONS") {
-      return new Response(null, {
-        headers: path.startsWith("/license") ? corsLicense() : cors(),
-      });
+      const headers = path.startsWith("/license")
+        ? corsLicense()
+        : path === "/feedback"
+          ? corsFeedback()
+          : cors();
+      return new Response(null, { headers });
     }
 
     try {
@@ -59,6 +68,9 @@ export default {
 
       const device = await handleDeviceInstallRoute(request, env, path);
       if (device) return device;
+
+      const feedback = await handleFeedbackRoute(request, env, path);
+      if (feedback) return feedback;
 
       if (path === "/" && request.method === "GET") {
         return json(
@@ -76,9 +88,14 @@ export default {
               license_status: "/license/status",
               gumroad_webhook: "/license/gumroad-webhook",
               device_install_set: "/device/install-set",
+              feedback: "/feedback",
             },
             store_origin: env.STORE_ORIGIN || null,
             d1: Boolean(env.LICENSES),
+            feedback_store: "d1",
+            feedback_forward: Boolean(
+              (env.FEEDBACK_N8N_WEBHOOK_URL || "").trim(),
+            ),
           },
           200,
         );
@@ -99,15 +116,17 @@ export default {
         return serveStats(url, env);
       }
 
+      const ua = request.headers.get("user-agent") || "";
+
       const d = path.match(/^\/d\/(mac|win|linux)$/);
       if (d && (request.method === "GET" || request.method === "HEAD")) {
-        return trackedPlatformRedirect(d[1] as Os, env, url, request.method);
+        return trackedPlatformRedirect(d[1] as Os, env, url, request.method, ua);
       }
 
       const v = path.match(/^\/v\/([^/]+)\/(.+)$/);
       if (v && (request.method === "GET" || request.method === "HEAD")) {
         const key = `v${v[1].replace(/^v/, "")}/${v[2]}`;
-        return trackedObject(key, inferOsFromName(v[2]), env, request.method);
+        return trackedObject(key, inferOsFromName(v[2]), env, request.method, ua);
       }
 
       return json({ error: "not_found" }, 404);
@@ -201,12 +220,46 @@ async function serveLatestJson(env: Env, method: string = "GET"): Promise<Respon
   return new Response(obj.body, { headers });
 }
 
-async function bump(env: Env, os: string): Promise<void> {
-  const key = `dl:${os}`;
+/** Third-party automation and scripting stacks — never a human install. */
+const BOT_UA_RE =
+  /curl|wget|httpie|python-requests|go-http|libwww|okhttp|bot|spider|crawler|headless|scrapy|axios\/|postman|insomnia/i;
+
+/** Our own tooling hitting the Worker during dev, CI and store sync. */
+const SELF_UA_RE =
+  /(?:^|\b)(?:node|node-fetch|undici|dochub-cli|doc-hub-store|dochub-downloads-worker|dochub-)/i;
+
+/** Recognizable real-browser engine/version tokens (bare "Mozilla/5.0" is not). */
+const BROWSER_UA_RE =
+  /chrome\/|crios\/|firefox\/|fxios\/|edg(?:e|a|ios)?\/|opr\/|opera\/|samsungbrowser\/|vivaldi\/|version\/[\d.]+ (?:mobile\/[^ ]+ )?safari/i;
+
+/**
+ * A hit counts as a real download only from a genuine desktop/mobile browser —
+ * not curl/bots and not our own CLI/store/test tooling. Bare or empty UAs are
+ * excluded (almost always scripts). Mirrors the admin dashboard classifier so
+ * `dlreal:*` and the admin "real" view agree.
+ */
+function isRealBrowser(ua: string): boolean {
+  const s = (ua || "").trim();
+  if (!s) return false;
+  if (BOT_UA_RE.test(s)) return false;
+  if (SELF_UA_RE.test(s)) return false;
+  return BROWSER_UA_RE.test(s);
+}
+
+async function incr(env: Env, key: string): Promise<void> {
   const cur = Number((await env.COUNTERS.get(key)) || "0");
   await env.COUNTERS.put(key, String(cur + 1));
-  const total = Number((await env.COUNTERS.get("dl:total")) || "0");
-  await env.COUNTERS.put("dl:total", String(total + 1));
+}
+
+async function bump(env: Env, os: string, ua: string = ""): Promise<void> {
+  // Raw all-time counters (every delivered GET, incl. curl/bots/tests).
+  await incr(env, `dl:${os}`);
+  await incr(env, "dl:total");
+  // Real counters — genuine browsers only.
+  if (isRealBrowser(ua)) {
+    await incr(env, `dlreal:${os}`);
+    await incr(env, "dlreal:total");
+  }
 }
 
 async function serveStats(url: URL, env: Env): Promise<Response> {
@@ -218,6 +271,14 @@ async function serveStats(url: URL, env: Env): Promise<Response> {
   const win = Number((await env.COUNTERS.get("dl:win")) || "0");
   const linux = Number((await env.COUNTERS.get("dl:linux")) || "0");
   const total = Number((await env.COUNTERS.get("dl:total")) || "0");
+
+  // Real (browser-only) counters — populated going forward by bump().
+  const real = {
+    mac: Number((await env.COUNTERS.get("dlreal:mac")) || "0"),
+    win: Number((await env.COUNTERS.get("dlreal:win")) || "0"),
+    linux: Number((await env.COUNTERS.get("dlreal:linux")) || "0"),
+    total: Number((await env.COUNTERS.get("dlreal:total")) || "0"),
+  };
 
   let devices: {
     count: number;
@@ -238,7 +299,7 @@ async function serveStats(url: URL, env: Env): Promise<Response> {
     }
   }
 
-  return json({ mac, win, linux, total, devices });
+  return json({ mac, win, linux, total, real, devices });
 }
 
 function inferOsFromName(name: string): Os | "other" {
@@ -285,6 +346,7 @@ async function trackedPlatformRedirect(
   env: Env,
   reqUrl: URL,
   method: string = "GET",
+  ua: string = "",
 ): Promise<Response> {
   if (!OS_SET.has(os)) return json({ error: "bad_os" }, 400);
   const manifestOrErr = await readManifest(env);
@@ -298,7 +360,7 @@ async function trackedPlatformRedirect(
     // recursive HEAD/GET through the public edge.
     const asKey = r2KeyFromUrl(key);
     if (asKey) {
-      return trackedObject(asKey, os, env, method);
+      return trackedObject(asKey, os, env, method, ua);
     }
     if (method === "HEAD") {
       const probe = await fetch(key, { method: "HEAD", redirect: "follow" });
@@ -307,11 +369,11 @@ async function trackedPlatformRedirect(
         headers: cors(),
       });
     }
-    await bump(env, os);
+    await bump(env, os, ua);
     return Response.redirect(key, 302);
   }
 
-  return trackedObject(key, os, env, method);
+  return trackedObject(key, os, env, method, ua);
 }
 
 async function trackedObject(
@@ -319,6 +381,7 @@ async function trackedObject(
   os: Os | "other",
   env: Env,
   method: string = "GET",
+  ua: string = "",
 ): Promise<Response> {
   const bucket = await requireBucket(env);
   if (bucket instanceof Response) return bucket;
@@ -345,7 +408,7 @@ async function trackedObject(
 
   const bodyObj = await bucket.get(key);
   if (!bodyObj) return json({ error: "object_not_found", key }, 404);
-  await bump(env, os === "other" ? "other" : os);
+  await bump(env, os === "other" ? "other" : os, ua);
   return new Response(bodyObj.body, { headers });
 }
 

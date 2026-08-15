@@ -10,6 +10,7 @@
     "db:migrate:local": "wrangler d1 migrations apply dochub-licenses --local",
     "test:license": "node src/license_test.mjs",
     "test:device-install": "node src/device_install_test.mjs",
+    "test:feedback": "node src/feedback_test.mjs",
     "gen:license-keys": "node scripts/gen-license-keys.mjs"
   },
   "devDependencies": {

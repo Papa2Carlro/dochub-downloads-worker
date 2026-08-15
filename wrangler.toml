@@ -22,6 +22,8 @@ GUMROAD_PACK_MAP = "{\"visual-ship\":\"com.dochub.pack.visual-ship\",\"visual-sh
 LICENSE_DEFAULT_SEATS = "2"
 
 # wrangler secret put STATS_TOKEN
+# Optional (not required — feedback SoT is D1 feedback_reports):
+# wrangler secret put FEEDBACK_N8N_WEBHOOK_URL
 
 [[kv_namespaces]]
 binding = "COUNTERS"
