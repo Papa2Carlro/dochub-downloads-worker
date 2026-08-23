@@ -122,8 +122,6 @@ function parsePackMap(env: LicenseEnv): Record<string, string> {
     return {
       "visual-ship": "com.dochub.pack.visual-ship",
       "visual-ship-gate": "com.dochub.pack.visual-ship",
-      "dtj": "com.dochub.pack.dtj",
-      "dtj-trace-gate": "com.dochub.pack.dtj",
     };
   }
   try {

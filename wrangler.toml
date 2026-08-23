@@ -18,7 +18,7 @@ compatibility_date = "2025-07-01"
 
 [vars]
 STORE_ORIGIN = "https://dochub-site.pages.dev"
-GUMROAD_PACK_MAP = "{\"visual-ship\":\"com.dochub.pack.visual-ship\",\"visual-ship-gate\":\"com.dochub.pack.visual-ship\",\"dtj\":\"com.dochub.pack.dtj\",\"dtj-trace-gate\":\"com.dochub.pack.dtj\"}"
+GUMROAD_PACK_MAP = "{\"visual-ship\":\"com.dochub.pack.visual-ship\",\"visual-ship-gate\":\"com.dochub.pack.visual-ship\"}"
 LICENSE_DEFAULT_SEATS = "2"
 
 # wrangler secret put STATS_TOKEN
